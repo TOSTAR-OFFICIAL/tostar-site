@@ -813,8 +813,10 @@ body.tab-join .fab:hover{background:#fff;color:#0a0a0b}
 (function () {
   'use strict';
   var $ = function (s) { return document.querySelector(s); };
-  var LS_KEY = 'tostar_ls_v3';
-  var LS_BL = 'tostar_ls_bl';
+  /* 共享后端（Supabase）：anon key 是公开用的客户端 key，安全由库里的 RLS 规则保证 */
+  var SB_URL = 'https://wywkjvgnghfrhovjmemc.supabase.co';
+  var SB_ANON = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Ind5d2tqdmduZ2hmcmhvdmptZW1jIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTgyOTQ1MDIsImV4cCI6MjExMzg3MDUwMn0.-EyTFBtxTkhdK-vwMCy44upwcUcNf0VXl-oXS0nvdC4';
+  var SECRET_KEY = 'tostar_admin_secret';
   var PAGE_SIZE = 10;
 
   var CATS = [
@@ -849,16 +851,79 @@ body.tab-join .fab:hover{background:#fff;color:#0a0a0b}
   function toast(msg) { var el = $('#toast'); el.textContent = msg; el.classList.add('show'); clearTimeout(toast._t); toast._t = setTimeout(function () { el.classList.remove('show'); }, 2600); }
   function catOf(k) { return CAT_MAP[k] || CATS[0]; }
 
-  /* 站内不内置任何示例数据：所有内容来自用户登记 / 发布的真实条目（存于访客浏览器的 localStorage） */
+  /* 站内不内置任何示例数据：所有内容来自用户登记 / 发布的真实条目，统一存在 Supabase 共享库，所有访客看到同一份数据 */
 
-  /* ---------------- 状态 ---------------- */
-  var state = { groups: [], cat: 'all', page: 1, bl: lsGet(LS_BL, []) || [] };
-  function loadGroups() {
-    var d = lsGet(LS_KEY, null);
-    state.groups = Array.isArray(d) ? d : [];
+  /* ---------------- 状态 + 共享后端接口 ---------------- */
+  var state = { groups: [], cat: 'all', page: 1, bl: [], loaded: false };
+  function sbHeaders(extra) {
+    var h = { 'apikey': SB_ANON, 'Authorization': 'Bearer ' + SB_ANON, 'Content-Type': 'application/json' };
+    if (extra) for (var k in extra) h[k] = extra[k];
+    return h;
   }
-  function saveGroups() { lsSet(LS_KEY, state.groups); }
-  function saveBl() { lsSet(LS_BL, state.bl); }
+  /* 拉取公开档案（RLS 只返回 hidden = false 的行），按创建时间倒序 */
+  function loadGroups() {
+    return Promise.all([
+      fetch(SB_URL + '/rest/v1/tostar_groups?select=id,doc,created_at&order=created_at.desc', { headers: sbHeaders() }).then(function (r) {
+        if (!r.ok) throw new Error('groups ' + r.status);
+        return r.json();
+      }),
+      fetch(SB_URL + '/rest/v1/tostar_blacklist?select=handle,platform,at&order=at.desc', { headers: sbHeaders() }).then(function (r) {
+        if (!r.ok) throw new Error('bl ' + r.status);
+        return r.json();
+      })
+    ]).then(function (res) {
+      state.groups = (res[0] || []).map(function (row) { return row.doc; }).filter(Boolean);
+      state.bl = (res[1] || []).map(function (b) { return { handle: norm(b.handle), platform: b.platform || '', at: b.at || '' }; });
+      state.loaded = true;
+      document.documentElement.setAttribute('data-sb', 'ok');
+      renderAll();
+      var rb = $('#review-body'); if (rb && rb.closest('.mask') && !rb.closest('.mask').hidden) renderReview();
+      return state.groups;
+    }).catch(function (err) {
+      state.groups = []; state.bl = []; state.loaded = true;
+      document.documentElement.setAttribute('data-sb', 'err');
+      renderAll();
+      toast('数据加载失败，请检查网络后刷新重试');
+      throw err;
+    });
+  }
+  /* 提交登记 / 招募帖：POST 到共享库；重复账号 409、黑名单 400 由数据库触发器兜底 */
+  function apiInsertGroup(g) {
+    var body = { id: g.id, verify_handle: g.verify.handle, status: g.status, doc: g };
+    return fetch(SB_URL + '/rest/v1/tostar_groups', { method: 'POST', headers: sbHeaders(), body: JSON.stringify(body) })
+      .then(function (r) {
+        return r.text().then(function (t) {
+          if (r.ok) return true;
+          var j = null; try { j = JSON.parse(t); } catch (e) {}
+          var msg = (j && (j.message || j.msg)) || t || ('HTTP ' + r.status);
+          var code = j && (j.code || j.error) || '';
+          var e = new Error(msg);
+          e.sbCode = code; e.status = r.status;
+          throw e;
+        });
+      });
+  }
+  /* 审核台管理操作：拉黑 / 解除，走数据库里的管理员函数（需要口令） */
+  function apiAdmin(action, handle, platform, secret) {
+    return fetch(SB_URL + '/rest/v1/rpc/tostar_admin', {
+      method: 'POST', headers: sbHeaders(),
+      body: JSON.stringify({ p_action: action, p_secret: secret || '', p_handle: handle, p_platform: platform || null })
+    }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    });
+  }
+  function getAdminSecret(forceAsk) {
+    var s = '';
+    try { s = localStorage.getItem(SECRET_KEY) || ''; } catch (e) {}
+    if (s && !forceAsk) return s;
+    var input = window.prompt('请输入管理员口令（审核台拉黑 / 解除需要）：', s || '');
+    if (input == null) return null;
+    s = input.trim();
+    if (s) { try { localStorage.setItem(SECRET_KEY, s); } catch (e) {} }
+    return s || null;
+  }
+  function clearAdminSecret() { try { localStorage.removeItem(SECRET_KEY); } catch (e) {} }
 
   /* ---------------- 渲染：已成团板面 ---------------- */
   function logoFace(g) {
@@ -1212,20 +1277,39 @@ body.tab-join .fab:hover{background:#fff;color:#0a0a0b}
       verify: { platform: platform, handle: handle, link: fullUrl(link), posts: posts, fans: fans },
       members: null, recruit: isRec ? rec : null
     };
-    state.groups.unshift(g); saveGroups();
+    state.groups.unshift(g);
     if (!isRec) state.cat = 'all';
     state.page = 1;
     renderAll();
-    $('#reg-body').innerHTML =
-      '<div class="reg-ok">' +
-        '<div class="okmark">√</div>' +
-        '<div class="m-kick" style="margin-top:16px">Review passed — 审核通过</div>' +
-        '<h3>已通过核验并上线</h3>' +
-        '<p>「' + esc(name) + '」已经写入 TO STAR 档案，运营账号核验通过：' + esc(platform) + ' @' + esc(handle) + ' · 帖子 ' + posts + ' 篇 · 粉丝 ' + fans + ' 位。</p>' +
-        '<div class="okcard">收录位置：<b>' + (isRec ? '招募板（第一页）' : '已成团板面') + '</b><br>绑定账号：<b>' + esc(platform) + ' @' + esc(handle) + '</b><br>审核结果：<b style="color:#6fd3a0">自动核验通过，已公开展示</b></div>' +
-        '<div class="reg-foot"><button type="button" class="btn btn-red" data-close>完成</button><button type="button" class="btn btn-ghost" data-open="' + (isRec ? 'reg-recruit' : 'reg-active') + '">再登记一个</button></div>' +
-      '</div>';
-    toast(isRec ? '招募帖已发布' : '已成团档案已上线');
+    var subBtn = $('#reg-submit');
+    if (subBtn) { subBtn.disabled = true; subBtn.innerHTML = '正在提交…'; }
+    apiInsertGroup(g).then(function () {
+      $('#reg-body').innerHTML =
+        '<div class="reg-ok">' +
+          '<div class="okmark">√</div>' +
+          '<div class="m-kick" style="margin-top:16px">Review passed — 审核通过</div>' +
+          '<h3>已通过核验并上线</h3>' +
+          '<p>「' + esc(name) + '」已经写入 TO STAR 档案，运营账号核验通过：' + esc(platform) + ' @' + esc(handle) + ' · 帖子 ' + posts + ' 篇 · 粉丝 ' + fans + ' 位。</p>' +
+          '<div class="okcard">收录位置：<b>' + (isRec ? '招募板（第一页）' : '已成团板面') + '</b><br>绑定账号：<b>' + esc(platform) + ' @' + esc(handle) + '</b><br>审核结果：<b style="color:#6fd3a0">自动核验通过，已公开展示</b></div>' +
+          '<div class="reg-foot"><button type="button" class="btn btn-red" data-close>完成</button><button type="button" class="btn btn-ghost" data-open="' + (isRec ? 'reg-recruit' : 'reg-active') + '">再登记一个</button></div>' +
+        '</div>';
+      toast(isRec ? '招募帖已发布' : '已成团档案已上线');
+    }).catch(function (err) {
+      /* 写入失败：回滚本地临时插入，按错误类型给出明确原因 */
+      state.groups = state.groups.filter(function (x) { return x.id !== id; });
+      renderAll();
+      var msg = String((err && err.message) || '');
+      var code = String((err && err.sbCode) || '');
+      var reasons = [];
+      if (code === '23505' || /duplicate key|handle_uq/i.test(msg)) reasons.push('该团队账号已绑定其他团，一个账号只能绑定一个团');
+      else if (/blacklisted/i.test(msg)) reasons.push('该团队账号已被列入黑名单，禁止登记与发布招募');
+      else reasons.push('提交失败：网络或服务暂时不可用，请稍后重试（' + (code || (err && err.status) || 'network') + '）');
+      if (subBtn) { subBtn.disabled = false; subBtn.innerHTML = (isRec ? '提交并发布招募' : '提交并登记档案') + ' <i>→</i>'; }
+      showErr(reasons);
+      /* 刷新一次，保证本地列表与服务端一致（例如别人刚登记了同名账号） */
+      try { loadGroups().catch(function () {}); } catch (e) {}
+      toast(reasons[0]);
+    });
   }
 
   /* ---------------- 审核台 ---------------- */
@@ -1329,18 +1413,41 @@ body.tab-join .fab:hover{background:#fff;color:#0a0a0b}
       var handle = bk.getAttribute('data-black');
       var g = state.groups.filter(function (x) { return x.verify && x.verify.handle === handle; })[0];
       if (!g) return;
-      state.groups = state.groups.filter(function (x) { return x !== g; });
-      state.bl.push({ handle: g.verify.handle, platform: g.verify.platform, at: new Date().toISOString().slice(0, 10) });
-      saveGroups(); saveBl(); renderAll(); renderReview();
-      toast('已拉黑 @' + handle + '，档案已下架');
+      var secret = getAdminSecret(false);
+      if (!secret) return;
+      bk.disabled = true;
+      apiAdmin('blacklist', handle, g.verify.platform, secret).then(function (res) {
+        if (!res || !res.ok) {
+          bk.disabled = false;
+          if (res && res.error === 'bad_secret') { clearAdminSecret(); toast('管理员口令不正确，请重新输入'); }
+          else toast('拉黑失败：' + ((res && res.error) || '未知错误'));
+          return;
+        }
+        state.groups = state.groups.filter(function (x) { return x !== g; });
+        state.bl.unshift({ handle: norm(handle), platform: g.verify.platform, at: new Date().toISOString().slice(0, 10) });
+        renderAll(); renderReview();
+        toast('已拉黑 @' + handle + '，档案已下架');
+      }).catch(function () { bk.disabled = false; toast('拉黑失败：网络或服务暂时不可用'); });
       return;
     }
     var ub = e.target.closest('[data-unblack]');
     if (ub) {
       var h2 = ub.getAttribute('data-unblack');
-      state.bl = state.bl.filter(function (b) { return b.handle !== h2; });
-      saveBl(); renderReview();
-      toast('已解除黑名单：@' + h2);
+      var secret2 = getAdminSecret(false);
+      if (!secret2) return;
+      ub.disabled = true;
+      apiAdmin('unblacklist', h2, null, secret2).then(function (res) {
+        if (!res || !res.ok) {
+          ub.disabled = false;
+          if (res && res.error === 'bad_secret') { clearAdminSecret(); toast('管理员口令不正确，请重新输入'); }
+          else toast('解除失败：' + ((res && res.error) || '未知错误'));
+          return;
+        }
+        state.bl = state.bl.filter(function (b) { return norm(b.handle) !== norm(h2); });
+        renderReview();
+        toast('已解除黑名单：@' + h2);
+        try { loadGroups().catch(function () {}); } catch (e2) {}
+      }).catch(function () { ub.disabled = false; toast('解除失败：网络或服务暂时不可用'); });
       return;
     }
 
@@ -1380,11 +1487,11 @@ body.tab-join .fab:hover{background:#fff;color:#0a0a0b}
   }
 
   /* ---------------- 启动 ---------------- */
-  loadGroups();
   renderAll();
   showTab('home', false); /* 每次进入默认都停在首页 Tab */
   tickClock();
   setInterval(tickClock, 1000);
+  loadGroups().catch(function () {}); /* 异步拉取共享库数据，成功后自动重绘 */
 })();
 </script>
 </body>
