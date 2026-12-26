@@ -652,6 +652,25 @@ body.tab-join .fab:hover{background:#fff;color:#0a0a0b}
   .bgm-txt{display:none}
   .bgm-eq{width:18px;height:16px}
 }
+/* ---- 应援色取色器 ---- */
+.cp-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.fld input[type="color"]#r-color{width:56px;height:40px;flex:none;padding:2px;background:#161619;border:1px solid #2a2a2e;cursor:pointer}
+.fld input[type="color"]#r-color::-webkit-color-swatch-wrapper{padding:2px}
+.fld input[type="color"]#r-color::-webkit-color-swatch{border:0}
+.cp-hex{font-family:var(--f-mono);font-size:12px;letter-spacing:.08em;color:var(--p-2);min-width:74px}
+.cp-swatches{display:flex;gap:6px;flex-wrap:wrap}
+.cp-sw{width:26px;height:26px;border:1px solid #2a2a2e;border-radius:0;cursor:pointer;transition:transform .15s,border-color .15s}
+.cp-sw:hover{transform:translateY(-2px);border-color:#fff}
+.cp-sw.on{border:2px solid #fff;box-shadow:0 0 0 1px #0a0a0b inset}
+/* ---- Logo 上传 ---- */
+.lg-row{display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+.lg-box{width:76px;height:76px;flex:none;display:grid;place-items:center;border:1px dashed #3a3a42;background:#131316;color:var(--p-4);font-size:11px;line-height:1.5;text-align:center;overflow:hidden}
+.lg-box img{width:100%;height:100%;object-fit:cover;display:block}
+.lg-main{display:flex;flex-direction:column;gap:6px;min-width:0;flex:1}
+.fld input[type="file"].lg-file{height:auto;padding:8px 10px;font-size:12px;color:var(--p-2);background:#131316;border:1px solid #2a2a2e;cursor:pointer}
+.fld input[type="file"].lg-file::file-selector-button{margin-right:10px;padding:5px 10px;background:var(--red);color:#fff;border:0;font-size:12px;font-weight:600;cursor:pointer}
+.lg-clear{align-self:flex-start;font-size:11px;color:var(--p-3);text-decoration:underline;background:none;border:0;cursor:pointer;padding:0}
+.lg-clear:hover{color:#fff}
 </style>
 </head>
 <body id="top" class="paged">
@@ -887,6 +906,23 @@ body.tab-join .fab:hover{background:#fff;color:#0a0a0b}
       throw err;
     });
   }
+  /* 上传团队 Logo 到云端 Storage（公共桶 tostar-logos，≤2MB 图片），返回公开访问 URL */
+  function uploadLogo(id, file) {
+    var extMap = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' };
+    var path = id + '.' + (extMap[file.type] || 'png');
+    return fetch(SB_URL + '/storage/v1/object/tostar-logos/' + path, {
+      method: 'POST',
+      headers: { 'apikey': SB_ANON, 'Authorization': 'Bearer ' + SB_ANON, 'Content-Type': file.type, 'x-upsert': 'false', 'cache-control': '31536000' },
+      body: file
+    }).then(function (r) {
+      if (r.ok) return SB_URL + '/storage/v1/object/public/tostar-logos/' + path;
+      return r.text().then(function (t) {
+        var e = new Error('logo upload ' + r.status + ' ' + t.slice(0, 140));
+        e.stage = 'upload'; e.status = r.status;
+        throw e;
+      });
+    });
+  }
   /* 提交登记 / 招募帖：POST 到共享库；重复账号 409、黑名单 400 由数据库触发器兜底 */
   function apiInsertGroup(g) {
     var body = { id: g.id, verify_handle: g.verify.handle, status: g.status, doc: g };
@@ -1102,6 +1138,60 @@ body.tab-join .fab:hover{background:#fff;color:#0a0a0b}
   /* ---------------- 登记 / 发布招募表单 ---------------- */
   var regType = 'active';
   var regPos = {};
+  var regLogoFile = null;
+  var regLogoPreviewUrl = null;
+
+  /* 应援色：预设色块快选 + 原生取色器任选任意颜色 */
+  function colorFieldHtml() {
+    return '<div class="fld span2"><span>应援色 <em>（点色块快选，或直接点左侧取色器自选任意颜色）</em></span>' +
+      '<div class="cp-row">' +
+        '<input type="color" id="r-color" value="' + PRESET[0] + '" aria-label="应援色取色器">' +
+        '<span class="cp-hex" id="r-color-hex">' + PRESET[0].toUpperCase() + '</span>' +
+        '<span class="cp-swatches">' + PRESET.concat(['#ff2338', '#ffffff', '#111111']).map(function (c) { return '<button type="button" class="cp-sw" data-cp="' + c + '" style="background:' + c + '" aria-label="应援色 ' + c + '"></button>'; }).join('') + '</span>' +
+      '</div></div>';
+  }
+
+  /* 团队 Logo：可选上传，存到云端 Storage，卡片/详情/搜索里展示 */
+  function logoFieldHtml() {
+    return '<div class="fld span2"><span>团队 Logo <em>（可选 · 显示在档案卡首图和详情页）</em></span>' +
+      '<div class="lg-row">' +
+        '<div class="lg-box" id="r-logo-box"><span>＋ 选图<br>预览</span></div>' +
+        '<div class="lg-main">' +
+          '<input type="file" class="lg-file" id="r-logo-file" accept="image/png,image/jpeg,image/webp,image/gif">' +
+          '<small>支持 PNG / JPG / WebP / GIF，不超过 2MB；建议正方形、透明底 PNG 效果最好。不传也可以，会用团名首字当占位。</small>' +
+          '<button type="button" class="lg-clear" id="r-logo-clear" hidden>移除已选图片</button>' +
+        '</div>' +
+      '</div></div>';
+  }
+
+  function syncColorUi() {
+    var inp = $('#r-color'), hx = $('#r-color-hex');
+    if (!inp) return;
+    var v = String(inp.value || '').toLowerCase();
+    if (hx) hx.textContent = v.toUpperCase();
+    var sw = document.querySelectorAll('#reg-body [data-cp]');
+    for (var i = 0; i < sw.length; i++) sw[i].classList.toggle('on', String(sw[i].getAttribute('data-cp')).toLowerCase() === v);
+  }
+
+  function resetLogoPick() {
+    regLogoFile = null;
+    if (regLogoPreviewUrl) { try { URL.revokeObjectURL(regLogoPreviewUrl); } catch (e) {} regLogoPreviewUrl = null; }
+    var box = $('#r-logo-box'); if (box) box.innerHTML = '<span>＋ 选图<br>预览</span>';
+    var f = $('#r-logo-file'); if (f) f.value = '';
+    var c = $('#r-logo-clear'); if (c) c.hidden = true;
+  }
+
+  function onLogoPick(file) {
+    var clr = $('#r-logo-clear');
+    if (!file) { resetLogoPick(); return; }
+    if (!/^image\/(png|jpeg|webp|gif)$/.test(file.type)) { toast('只支持 PNG / JPG / WebP / GIF 图片'); resetLogoPick(); return; }
+    if (file.size > 2 * 1024 * 1024) { toast('图片超过 2MB，请压缩后再上传'); resetLogoPick(); return; }
+    regLogoFile = file;
+    if (regLogoPreviewUrl) { try { URL.revokeObjectURL(regLogoPreviewUrl); } catch (e) {} }
+    regLogoPreviewUrl = URL.createObjectURL(file);
+    var box = $('#r-logo-box'); if (box) box.innerHTML = '<img src="' + regLogoPreviewUrl + '" alt="logo 预览">';
+    if (clr) clr.hidden = false;
+  }
 
   function regFormHtml(type) {
     var isRec = type === 'recruit';
@@ -1123,8 +1213,9 @@ body.tab-join .fab:hover{background:#fff;color:#0a0a0b}
         '<label class="fld"><span>英文名 / 简称</span><input type="text" id="r-alias" maxlength="40" placeholder="例如：ORANGE SEA HOTLINE"></label>' +
         '<label class="fld"><span>分类 <em>*</em></span><select id="r-cat">' + CATS.map(function (c) { return '<option value="' + c.k + '">' + c.label + '</option>'; }).join('') + '</select></label>' +
         '<label class="fld"><span>成团日期 <em>*</em></span><input type="date" id="r-debut"></label>' +
-        '<label class="fld"><span>应援色</span><select id="r-color">' + PRESET.map(function (c, i) { return '<option value="' + c + '"' + (i === 0 ? ' selected' : '') + '>' + c + '</option>'; }).join('') + '</select></label>' +
+        colorFieldHtml() +
         '<label class="fld"><span>一句话简介</span><input type="text" id="r-tagline" maxlength="60" placeholder="用一句话说清你们是什么样的团"></label>' +
+        logoFieldHtml() +
       '</div></div>';
 
     var RECRUIT_FIELDS =
@@ -1132,7 +1223,7 @@ body.tab-join .fab:hover{background:#fff;color:#0a0a0b}
         '<label class="fld"><span>团名 <em>*</em></span><input type="text" id="r-name" maxlength="30" placeholder="例如：月亮打烊了"></label>' +
         '<label class="fld"><span>英文名 / 简称</span><input type="text" id="r-alias" maxlength="40" placeholder="用于核对账号名称，例如 MOON CLOSED"></label>' +
         '<label class="fld"><span>分类 <em>*</em></span><select id="r-cat">' + CATS.map(function (c) { return '<option value="' + c.k + '">' + c.label + '</option>'; }).join('') + '</select></label>' +
-        '<label class="fld"><span>应援色</span><select id="r-color">' + PRESET.map(function (c, i) { return '<option value="' + c + '"' + (i === 0 ? ' selected' : '') + '>' + c + '</option>'; }).join('') + '</select></label>' +
+        colorFieldHtml() +
         '<label class="fld"><span>风格 <em>*</em></span><input type="text" id="r-style" maxlength="24" placeholder="例如：日系地下偶像 / 王道、电音 / 未来感"></label>' +
         '<label class="fld"><span>类型 <em>*</em>（写清楚是线上线下）</span><select id="r-mode"><option value="线上">线上</option><option value="线下">线下</option><option value="线上+线下">线上 + 线下</option></select></label>' +
         '<label class="fld"><span>所在 IP <em>*</em></span><input type="text" id="r-ip" maxlength="16" placeholder="例如：上海 / 成都 / 线上无地区限制"></label>' +
@@ -1140,6 +1231,7 @@ body.tab-join .fab:hover{background:#fff;color:#0a0a0b}
         '<label class="fld span2"><span>想招募的成员 <em>*</em>（写要求和条件）</span><textarea id="r-want" maxlength="300" placeholder="例如：缺主唱、主舞；年满 18 岁，每周能排练 2 次，有作品或舞台经验优先，地区不限。"></textarea></label>' +
         '<label class="fld span2"><span>团队承诺 / 待遇 <em>*</em></span><textarea id="r-offer" maxlength="300" placeholder="例如：提供排练场地与妆造补贴，演出收入均分，不收任何入团费。"></textarea></label>' +
         '<label class="fld span2"><span>联系方式 <em>*</em>（希望队员怎么投递资料联系你）</span><textarea id="r-contact" maxlength="200" placeholder="例如：私信团队账号，发送自我介绍 + 1 分钟才艺视频 + 过往作品链接。"></textarea></label>' +
+        logoFieldHtml() +
       '</div>' +
       '<div class="dt-note" style="margin-top:14px">注意：请核实对方真实信息，注意保护个人隐私！不要贸然签署 / 承诺不明所以的条约！</div>' +
       '</div>';
@@ -1174,8 +1266,19 @@ body.tab-join .fab:hover{background:#fff;color:#0a0a0b}
   function openRegister(type) {
     regType = type === 'recruit' ? 'recruit' : 'active';
     regPos = {};
+    regLogoFile = null;
     $('#reg-body').innerHTML = regFormHtml(regType);
     var body = $('#reg-body');
+    var colInp = $('#r-color');
+    if (colInp) colInp.addEventListener('input', syncColorUi);
+    body.querySelectorAll('[data-cp]').forEach(function (b) {
+      b.addEventListener('click', function () { if (colInp) { colInp.value = b.getAttribute('data-cp'); syncColorUi(); } });
+    });
+    syncColorUi();
+    var lf = $('#r-logo-file');
+    if (lf) lf.addEventListener('change', function () { onLogoPick(lf.files && lf.files[0]); });
+    var lc = $('#r-logo-clear');
+    if (lc) lc.addEventListener('click', function () { resetLogoPick(); });
     body.querySelectorAll('[data-seg]').forEach(function (b) {
       b.addEventListener('click', function () { openRegister(b.getAttribute('data-seg')); });
     });
@@ -1277,13 +1380,19 @@ body.tab-join .fab:hover{background:#fff;color:#0a0a0b}
       verify: { platform: platform, handle: handle, link: fullUrl(link), posts: posts, fans: fans },
       members: null, recruit: isRec ? rec : null
     };
+    if (regLogoFile) g.logo_url = ''; /* 先占位，上传成功后回填真实 URL */
     state.groups.unshift(g);
     if (!isRec) state.cat = 'all';
     state.page = 1;
     renderAll();
     var subBtn = $('#reg-submit');
-    if (subBtn) { subBtn.disabled = true; subBtn.innerHTML = '正在提交…'; }
-    apiInsertGroup(g).then(function () {
+    if (subBtn) { subBtn.disabled = true; subBtn.innerHTML = regLogoFile ? '正在上传 Logo…' : '正在提交…'; }
+    var logoTask = regLogoFile ? uploadLogo(id, regLogoFile).then(function (u) {
+      g.logo_url = u;
+      renderAll(); /* Logo 到位后立刻重绘，卡片首图随即换成刚上传的 Logo */
+      if (subBtn) subBtn.innerHTML = '正在提交…';
+    }) : Promise.resolve();
+    logoTask.then(function () { return apiInsertGroup(g); }).then(function () {
       $('#reg-body').innerHTML =
         '<div class="reg-ok">' +
           '<div class="okmark">√</div>' +
@@ -1303,6 +1412,7 @@ body.tab-join .fab:hover{background:#fff;color:#0a0a0b}
       var reasons = [];
       if (code === '23505' || /duplicate key|handle_uq/i.test(msg)) reasons.push('该团队账号已绑定其他团，一个账号只能绑定一个团');
       else if (/blacklisted/i.test(msg)) reasons.push('该团队账号已被列入黑名单，禁止登记与发布招募');
+      else if (err && err.stage === 'upload') reasons.push('Logo 上传失败：请检查图片后重试（或换一张更小的 JPG / PNG 再提交）');
       else reasons.push('提交失败：网络或服务暂时不可用，请稍后重试（' + (code || (err && err.status) || 'network') + '）');
       if (subBtn) { subBtn.disabled = false; subBtn.innerHTML = (isRec ? '提交并发布招募' : '提交并登记档案') + ' <i>→</i>'; }
       showErr(reasons);
